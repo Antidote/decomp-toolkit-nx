@@ -132,6 +132,8 @@ Generates `ldscript.lcf` for `mwldeppc.exe`.
 
 ## Commands
 
+[Nintendo Switch NSO commands](docs/nx.md)
+
 ### ar create
 
 Create a static library (.a) from the input objects.
