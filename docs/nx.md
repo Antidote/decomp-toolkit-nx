@@ -1,24 +1,53 @@
 # Nintendo Switch NSO modules
 
-The NX commands read NSO0 modules with raw or LZ4-compressed segments. They validate the sizes and optional SHA-256 hashes before using the data.
+DTK reads raw and LZ4-compressed NSO0 segments and verifies the hashes in the header.
 
 ```sh
 dtk nx info main
-dtk nx split main out --layout splits.json
-ld.lld -static -e 0 --build-id=none -z max-page-size=0x1000 -T out/layout.ld --whole-archive out/objects.a --no-whole-archive -o out/main.elf
+dtk nx split config/main/config.yml out
+ld.lld -static -e 0 --build-id=none --emit-relocs -z max-page-size=0x1000 -T out/layout.ld --whole-archive out/objects.a --no-whole-archive -o out/main.elf
 dtk nx verify main out/main.elf
 dtk nx pack main out/main.elf out/main.nso
 ```
 
-The optional layout uses module-relative addresses. Each boundary starts a new AArch64 relocatable archive member. Without a layout, the archive contains one object per nonempty segment, including BSS. Use an archive reader to extract individual objects. Symbols default to global data symbols and can be marked `function`, `weak`, or `local`.
+Paths in the NX module configuration are relative to its directory. Use
+`--object PATH` to select a different local copy of the input NSO.
 
-```json
-{
-  "boundaries": [0, 16],
-  "symbols": [{"name": "entry", "address": 0, "size": 16, "function": true}]
-}
+```yaml
+object: ../../orig/mpr/main
+symbols: symbols.txt
+splits: splits.txt
 ```
 
-The link script places the objects at their original virtual addresses. Verification checks all three ELF load segments, their flags, BSS extent and every file-backed byte. It accepts additional ELF sections outside those segments, such as a static symbol table.
+Use DTK's standard symbols and splits syntax with module-relative addresses.
+A unit can own disjoint ranges in several segments. Archive members contain
+AArch64 ELF RELA records and symbol definitions. The linker script orders the
+individual ranges and checks the size of each output segment. The original
+binary and optional JSON layout entry points are also supported.
 
-Packaging retains the template build ID, module name, BSS extent and per-segment compression settings. An unchanged image reproduces the input NSO byte for byte. Changed segments use fresh hashes and, when requested by the header, LZ4 compression.
+The code pass uses function symbols and the MOD0 unwind index. It reconstructs
+PC-relative branches, literal loads, ADR and ADRP references, and low-immediate
+ADD and load/store references. The register pass follows basic-block edges and
+discards conflicting definitions at joins. It recognizes signed word jump
+tables dispatched through a table-relative indirect branch. Module metadata
+supplies the dynamic symbol values, runtime RELA records, PLT slots and unwind
+references. Imported targets retain the module's GOT, PLT and loader bindings.
+
+Use `block_relocations` and `add_relocations` for ambiguous references.
+A blocked range has an exclusive end. An explicit relocation names its ELF
+type and target symbol and accepts a signed addend.
+
+```yaml
+block_relocations:
+  - source: .rodata:0x2000
+    end: .rodata:0x2010
+add_relocations:
+  - source: .data:0x4000
+    type: R_AARCH64_ABS64
+    target: object_name
+    addend: 8
+```
+
+Verification checks PT_LOAD addresses, flags, sizes, BSS extent and every
+file-backed byte. Packaging preserves the template build ID and compression
+settings. An unchanged image reproduces the input NSO byte for byte.

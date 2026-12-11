@@ -27,6 +27,13 @@ pub struct Nso<'a> {
 }
 
 impl<'a> Nso<'a> {
+    pub fn bytes(&self, address: u64, size: u64) -> Option<&[u8]> {
+        self.segments.iter().find_map(|s| {
+            let i = usize::try_from(address.checked_sub(s.address)?).ok()?;
+            s.data.get(i..i.checked_add(usize::try_from(size).ok()?)?)
+        })
+    }
+
     pub fn parse(file: &'a [u8]) -> Result<Self> {
         ensure!(file.len() >= 0x100 && &file[..4] == b"NSO0", "Invalid NSO0 header");
         let word = |offset| LittleEndian::read_u32(&file[offset..]);

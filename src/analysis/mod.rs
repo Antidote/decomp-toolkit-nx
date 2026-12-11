@@ -11,6 +11,7 @@ use crate::{
     },
 };
 
+pub mod aarch64;
 pub mod cfa;
 pub mod executor;
 pub mod objects;
