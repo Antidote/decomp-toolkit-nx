@@ -17,6 +17,7 @@ pub mod map;
 pub mod ncompress;
 pub mod nested;
 pub mod nlzss;
+pub mod nso;
 pub mod path;
 pub mod rarc;
 pub mod read;

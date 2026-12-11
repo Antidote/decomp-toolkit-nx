@@ -10,6 +10,7 @@ pub mod extab;
 pub mod map;
 pub mod metroidbuildinfo;
 pub mod nlzss;
+pub mod nx;
 pub mod rarc;
 pub mod rel;
 pub mod rso;
