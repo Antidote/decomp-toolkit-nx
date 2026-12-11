@@ -1,4 +1,9 @@
-use std::{collections::BTreeSet, fs, io::Write, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fs,
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, ensure};
 use argp::FromArgs;
@@ -10,7 +15,13 @@ use serde::Deserialize;
 use typed_path::Utf8NativePathBuf;
 
 use crate::{
-    util::{nso::Nso, path::native_path},
+    analysis::aarch64,
+    obj::{ObjArchitecture, ObjInfo, ObjKind, ObjSection, ObjSectionKind, ObjSymbolKind},
+    util::{
+        config::{SectionAddressRef, apply_splits, parse_symbol_line, signed_hex_serde},
+        nso::Nso,
+        path::native_path,
+    },
     vfs::open_file,
 };
 
@@ -53,6 +64,9 @@ struct Split {
     #[argp(option, from_str_fn(native_path))]
     /// optional JSON split boundaries and symbols
     layout: Option<Utf8NativePathBuf>,
+    #[argp(option, from_str_fn(native_path))]
+    /// override the object path from the project configuration
+    object: Option<Utf8NativePathBuf>,
 }
 
 #[derive(FromArgs, Debug)]
@@ -87,6 +101,14 @@ struct Pack {
 struct Layout {
     boundaries: BTreeSet<u64>,
     symbols: Vec<Symbol>,
+    #[serde(skip)]
+    blocks: Vec<(bool, u64, u64)>,
+    #[serde(skip)]
+    overrides: BTreeMap<u64, aarch64::Reloc>,
+    #[serde(skip)]
+    override_names: BTreeMap<u64, String>,
+    #[serde(skip)]
+    units: BTreeMap<u64, Vec<(u64, String)>>,
 }
 
 #[derive(Deserialize)]
@@ -103,10 +125,211 @@ struct Symbol {
     weak: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModuleConfig {
+    object: PathBuf,
+    symbols: PathBuf,
+    splits: PathBuf,
+    #[serde(default)]
+    block_relocations: Vec<crate::cmd::dol::BlockRelocationConfig>,
+    #[serde(default)]
+    add_relocations: Vec<AddRelocation>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddRelocation {
+    source: SectionAddressRef,
+    target: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default, with = "signed_hex_serde")]
+    addend: i64,
+}
+
+fn project_layout(nso: &Nso, dir: &Path, config: &ModuleConfig) -> Result<Layout> {
+    let mut sections = Vec::new();
+    let data = &nso.segments[2];
+    for (i, (name, address, size, kind)) in nso
+        .segments
+        .iter()
+        .zip([ObjSectionKind::Code, ObjSectionKind::ReadOnlyData, ObjSectionKind::Data])
+        .map(|(s, kind)| (s.name, s.address, s.size, kind))
+        .chain(std::iter::once(("bss", data.address + data.size, data.bss, ObjSectionKind::Bss)))
+        .enumerate()
+    {
+        sections.push(ObjSection {
+            name: format!(".{name}"),
+            kind,
+            address,
+            size,
+            data: Vec::new(),
+            align: 1,
+            elf_index: i as u32,
+            relocations: Default::default(),
+            virtual_address: None,
+            file_offset: 0,
+            section_known: true,
+            splits: Default::default(),
+        });
+    }
+    let mut obj = ObjInfo::new(
+        ObjKind::Executable,
+        ObjArchitecture::Aarch64,
+        String::new(),
+        vec![],
+        sections,
+    );
+    let mut layout = Layout::default();
+    let path = dir.join(&config.splits);
+    apply_splits(&mut BufReader::new(fs::File::open(&path)?), &mut obj)
+        .with_context(|| format!("Reading {}", path.display()))?;
+    for (_, _, start, split) in obj.sections.all_splits() {
+        ensure!(!split.common && !split.skip, "Unsupported NX split attributes for {}", split.unit);
+        layout.boundaries.extend([u64::from(start), u64::from(split.end)]);
+        layout.units.entry(start.into()).or_default().push((split.end.into(), split.unit.clone()));
+    }
+    let path = dir.join(&config.symbols);
+    for (i, line) in BufReader::new(fs::File::open(&path)?).lines().enumerate() {
+        if let Some(symbol) = parse_symbol_line(&line?, &mut obj)
+            .with_context(|| format!("{}:{}", path.display(), i + 1))?
+        {
+            let section =
+                symbol.section.context("Absolute symbols are unsupported in NX module configs")?;
+            let sec = &obj.sections[section];
+            ensure!(
+                (sec.address..sec.address + sec.size).contains(&symbol.address),
+                "{} lies outside {}",
+                symbol.name,
+                sec.name
+            );
+            if symbol.flags.is_no_reloc() {
+                layout.blocks.push((true, symbol.address, symbol.address + symbol.size));
+            }
+            layout.symbols.push(Symbol {
+                name: symbol.name,
+                address: symbol.address,
+                size: symbol.size,
+                function: symbol.kind == ObjSymbolKind::Function,
+                local: symbol.flags.is_local(),
+                weak: symbol.flags.is_weak(),
+            });
+        }
+    }
+    for rule in &config.block_relocations {
+        let (is_source, lo) = match (&rule.source, &rule.target) {
+            (Some(src), None) => (true, src),
+            (None, Some(dst)) => (false, dst),
+            _ => anyhow::bail!("Specify one source or target in block_relocations"),
+        };
+        let start = u64::from(lo.resolve(&obj)?.address);
+        let end = rule.end.as_ref().map_or(start + 1, |v| u64::from(v.address));
+        ensure!(
+            end > start
+                && rule.end.as_ref().is_none_or(|v| v.section.is_none() || v.section == lo.section),
+            "Invalid blocked range at {start:#x}"
+        );
+        layout.blocks.push((is_source, start, end));
+    }
+    for rule in &config.add_relocations {
+        let pc = u64::from(rule.source.resolve(&obj)?.address);
+        let mut candidates = layout.symbols.iter().filter(|s| s.name == rule.target);
+        let symbol = candidates
+            .next()
+            .with_context(|| format!("Unknown relocation target {}", rule.target))?;
+        ensure!(candidates.next().is_none(), "Ambiguous relocation target {}", rule.target);
+        let (kind, mask) = aarch64::relocation_type(&rule.kind)
+            .with_context(|| format!("Unsupported AArch64 relocation {}", rule.kind))?;
+        if !symbol.local {
+            layout.override_names.insert(pc, symbol.name.clone());
+        }
+        layout.overrides.insert(pc, aarch64::Reloc {
+            kind,
+            target: symbol.address,
+            mask,
+            addend: rule.addend,
+        });
+    }
+    Ok(layout)
+}
+
+fn object_symbol(
+    name: &str,
+    value: u64,
+    size: u64,
+    function: bool,
+    local: bool,
+    weak: bool,
+    section: write::SymbolSection,
+) -> write::Symbol {
+    write::Symbol {
+        name: name.as_bytes().into(),
+        value,
+        size,
+        kind: if function { SymbolKind::Text } else { SymbolKind::Data },
+        scope: if local { SymbolScope::Compilation } else { SymbolScope::Linkage },
+        weak,
+        section,
+        flags: SymbolFlags::None,
+    }
+}
+
 fn split(nso: &Nso, mut layout: Layout, out: &Path) -> Result<()> {
+    let mapped =
+        |addr| nso.segments.iter().any(|s| (s.address..s.address + s.size + s.bss).contains(&addr));
+    ensure!(
+        layout
+            .boundaries
+            .iter()
+            .all(|&addr| mapped(addr)
+                || nso.segments.iter().any(|s| addr == s.address + s.size + s.bss)),
+        "Split boundary outside NSO segments"
+    );
+    ensure!(
+        layout
+            .symbols
+            .iter()
+            .all(|s| mapped(s.address) && !s.name.is_empty() && !s.name.contains('\0')),
+        "Invalid NSO symbol"
+    );
     layout.symbols.sort_by_key(|s| s.address);
-    let mut syms = layout.symbols.iter().peekable();
-    let mut boundaries = layout.boundaries.iter().copied().peekable();
+    let functions: BTreeMap<_, _> = layout
+        .symbols
+        .iter()
+        .filter(|s| s.function && s.size > 0)
+        .map(|s| (s.address, s.size))
+        .collect();
+    let mut relocs = aarch64::recover(nso, &functions, &layout.boundaries)?;
+    relocs.retain(|pc, r| {
+        !layout
+            .blocks
+            .iter()
+            .any(|&(source, start, end)| (start..end).contains(if source { pc } else { &r.target }))
+    });
+    relocs.extend(layout.overrides.iter().map(|(&pc, &r)| (pc, r)));
+    let mut named = BTreeMap::new();
+    for symbol in &layout.symbols {
+        if !symbol.local {
+            named.entry(symbol.address).or_insert(symbol);
+        }
+    }
+    // A cross-object reference to a local or an unnamed byte gets a stable
+    // link-visible alias. Prefer a named enclosing symbol plus its ELF addend.
+    let mut targets = BTreeMap::new();
+    let mut anchors = BTreeMap::new();
+    for r in relocs.values() {
+        targets.entry(r.target).or_insert_with(|| {
+            if let Some((&addr, s)) = named.range(..=r.target).next_back()
+                && (addr == r.target || r.target - addr < s.size)
+            {
+                return (s.name.clone(), (r.target - addr) as i64);
+            }
+            let name = format!("__dtk_nx_{:08x}", r.target);
+            anchors.insert(r.target, name.clone());
+            (name, 0)
+        });
+    }
     let mut script = String::from(
         "OUTPUT_ARCH(aarch64)\nPHDRS { text PT_LOAD FLAGS(5); rodata PT_LOAD FLAGS(4); data PT_LOAD FLAGS(6); }\nSECTIONS {\n",
     );
@@ -117,6 +340,7 @@ fn split(nso: &Nso, mut layout: Layout, out: &Path) -> Result<()> {
         .iter()
         .map(|s| (s.name, s.address, s.size, s.data.as_ref()))
         .chain(std::iter::once(("bss", data.address + data.size, data.bss, &[][..])));
+    let mut members = BTreeMap::<String, Vec<_>>::new();
     for (name, start, size, bytes) in regions {
         let end = start + size;
         let kind = match name {
@@ -125,60 +349,110 @@ fn split(nso: &Nso, mut layout: Layout, out: &Path) -> Result<()> {
             "bss" => SectionKind::UninitializedData,
             _ => SectionKind::Data,
         };
-        let mut pos = start;
-        while pos < end {
-            if boundaries.peek() == Some(&pos) {
-                boundaries.next();
-            }
-            let next = boundaries.peek().copied().unwrap_or(end).min(end);
-            ensure!(next > pos, "Split boundary outside NSO segments");
-            let mut obj =
-                write::Object::new(BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little);
-            let id =
-                obj.add_section(Vec::new(), format!(".nx.{name}.{pos:016x}").into_bytes(), kind);
-            if kind == SectionKind::UninitializedData {
-                obj.append_section_bss(id, next - pos, 1);
-            } else {
-                obj.append_section_data(
-                    id,
-                    &bytes[(pos - start) as usize..(next - start) as usize],
-                    1,
-                );
-            }
-            while let Some(s) = syms.next_if(|s| s.address < next) {
-                ensure!(
-                    s.address >= pos && !s.name.is_empty() && !s.name.contains('\0'),
-                    "Invalid symbol {}",
-                    s.name
-                );
-                obj.add_symbol(write::Symbol {
-                    name: s.name.as_bytes().to_vec(),
-                    value: s.address - pos,
-                    size: s.size,
-                    kind: if s.function { SymbolKind::Text } else { SymbolKind::Data },
-                    scope: if s.local { SymbolScope::Compilation } else { SymbolScope::Linkage },
-                    weak: s.weak,
-                    section: write::SymbolSection::Section(id),
-                    flags: SymbolFlags::None,
-                });
-            }
-            let object = obj.write()?;
-            let header = ar::Header::new(format!("{pos:x}.o").into_bytes(), object.len() as u64);
-            archive.append(&header, object.as_slice())?;
-            pos = next;
+        let mut points = vec![start];
+        if size > 0 {
+            points.extend(layout.boundaries.range(start + 1..end).copied());
         }
-        // A segment end can be an explicit boundary, including when the next segment is unaligned.
-        if boundaries.peek() == Some(&end) {
-            boundaries.next();
+        points.push(end);
+        let mut active = Vec::new();
+        for pair in points.windows(2).filter(|p| p[0] < p[1]) {
+            let (lo, hi) = (pair[0], pair[1]);
+            active.retain(|(stop, _)| *stop > lo);
+            if let Some(units) = layout.units.get(&lo) {
+                active.extend(units.iter().cloned());
+            }
+            // The linker can pool literals from different input units. Emit
+            // one physical definition even when the ownership ranges overlap.
+            let owner =
+                active.first().map(|(_, unit)| unit.clone()).unwrap_or_else(|| format!("{lo:x}.o"));
+            let slice = if kind == SectionKind::UninitializedData {
+                &[][..]
+            } else {
+                &bytes[(lo - start) as usize..(hi - start) as usize]
+            };
+            members.entry(owner).or_default().push((name, kind, lo, hi, slice));
         }
         let phdr = if name == "bss" { "data" } else { name };
         let noload = if name == "bss" { " (NOLOAD)" } else { "" };
         script.push_str(&format!(" .{name} {start:#x}{noload} : {{ *(SORT_BY_NAME(.nx.{name}.*)) }} :{phdr}\n ASSERT(SIZEOF(.{name}) == {size:#x}, \"{name} size changed\")\n"));
     }
-    ensure!(
-        syms.next().is_none() && boundaries.next().is_none(),
-        "Layout extends outside NSO segments"
-    );
+    for (owner, parts) in members {
+        let mut obj =
+            write::Object::new(BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little);
+        let mut ids = HashMap::new();
+        let mut pending = Vec::new();
+        for (name, kind, lo, hi, bytes) in parts {
+            let id = obj.add_section(vec![], format!(".nx.{name}.{lo:016x}").into_bytes(), kind);
+            let mut bytes = bytes.to_vec();
+            for (&pc, r) in relocs.range(lo..hi) {
+                let i = (pc - lo) as usize;
+                let width = if r.mask > u64::from(u32::MAX) { 8 } else { 4 };
+                let field = bytes
+                    .get_mut(i..i + width)
+                    .with_context(|| format!("Split cuts relocation at {pc:#x}"))?;
+                for (byte, mask) in field.iter_mut().zip(r.mask.to_le_bytes()) {
+                    *byte &= !mask;
+                }
+                pending.push((id, pc, pc - lo, r));
+            }
+            if kind == SectionKind::UninitializedData {
+                obj.append_section_bss(id, hi - lo, 1);
+            } else {
+                obj.append_section_data(id, &bytes, 1);
+            }
+            let i = layout.symbols.partition_point(|s| s.address < lo);
+            for s in layout.symbols[i..].iter().take_while(|s| s.address < hi) {
+                let sym = obj.add_symbol(object_symbol(
+                    &s.name,
+                    s.address - lo,
+                    s.size,
+                    s.function,
+                    s.local,
+                    s.weak,
+                    write::SymbolSection::Section(id),
+                ));
+                if !s.local {
+                    ids.insert(s.name.as_str(), sym);
+                }
+            }
+            for (&pc, n) in anchors.range(lo..hi) {
+                let sym = obj.add_symbol(object_symbol(
+                    n,
+                    pc - lo,
+                    0,
+                    false,
+                    false,
+                    false,
+                    write::SymbolSection::Section(id),
+                ));
+                ids.insert(n, sym);
+            }
+        }
+        for (id, pc, offset, r) in pending {
+            let (name, addend) = &targets[&r.target];
+            let name = layout.override_names.get(&pc).unwrap_or(name);
+            let symbol = *ids.entry(name).or_insert_with(|| {
+                obj.add_symbol(object_symbol(
+                    name,
+                    0,
+                    0,
+                    false,
+                    false,
+                    false,
+                    write::SymbolSection::Undefined,
+                ))
+            });
+            obj.add_relocation(id, write::Relocation {
+                offset,
+                symbol,
+                addend: *addend + r.addend,
+                flags: object::RelocationFlags::Elf { r_type: r.kind },
+            })?;
+        }
+        let object = obj.write()?;
+        let header = ar::Header::new(owner.into_bytes(), object.len() as u64);
+        archive.append(&header, object.as_slice())?;
+    }
     script.push_str(" /DISCARD/ : { *(.comment) *(.note*) }\n}\n");
     fs::create_dir_all(out)?;
     fs::write(out.join("objects.a"), archive.into_inner()?.into_inner())?;
@@ -193,17 +467,43 @@ pub fn run(args: Args) -> Result<()> {
         Command::Verify(a) => &a.input,
         Command::Pack(a) => &a.input,
     };
-    let mut file = open_file(input, false)?;
+    let path = Path::new(input.as_str());
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let config = if matches!(&args.command, Command::Split(_))
+        && matches!(path.extension().and_then(|v| v.to_str()), Some("yml" | "yaml"))
+    {
+        Some(serde_yaml::from_slice::<ModuleConfig>(&fs::read(path)?)?)
+    } else {
+        None
+    };
+    let object = match (&args.command, &config) {
+        (Command::Split(s), Some(c)) => s
+            .object
+            .as_ref()
+            .map(|p| PathBuf::from(p.as_str()))
+            .unwrap_or_else(|| dir.join(&c.object)),
+        (Command::Split(s), None) => {
+            ensure!(s.object.is_none(), "--object requires a project config");
+            path.to_owned()
+        }
+        _ => path.to_owned(),
+    };
+    let object =
+        native_path(object.to_str().context("Invalid object path")?).map_err(anyhow::Error::msg)?;
+    let mut file = open_file(&object, false)?;
     let template = file.map()?;
     let nso = Nso::parse(template).with_context(|| format!("Reading {input}"))?;
-    match args.command {
+    match &args.command {
         Command::Info(_) => {
             let mut out = std::io::stdout().lock();
             serde_json::to_writer_pretty(&mut out, &nso)?;
             writeln!(out)?;
         }
         Command::Split(a) => {
-            let layout = if let Some(path) = a.layout {
+            let layout = if let Some(c) = config {
+                ensure!(a.layout.is_none(), "--layout conflicts with project config");
+                project_layout(&nso, dir, &c)?
+            } else if let Some(path) = &a.layout {
                 serde_json::from_slice(open_file(&path, false)?.map()?)?
             } else {
                 Layout::default()
