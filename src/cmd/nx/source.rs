@@ -241,6 +241,15 @@ impl Sources {
     }
 }
 
+// A unit can list the same pooled data next to multiple disjoint text runs.
+// Preserve input order and consume that range only once in the compiler section.
+fn distinct_ranges(
+    ranges: &[(String, u64, u64)],
+) -> impl Iterator<Item = &(String, u64, u64)> {
+    let mut seen = BTreeSet::new();
+    ranges.iter().filter(move |&range| seen.insert(range))
+}
+
 pub(super) fn read(
     layout: &Layout,
     directory: &Path,
@@ -263,7 +272,7 @@ pub(super) fn read(
         let mut spans = functions(&elf, name, &mut addrs).with_context(|| format!("Mapping {name}"))?;
         let mut offsets = HashMap::new();
         let sections = layout.sections.get(name).with_context(|| format!("Unknown source unit {name}"))?;
-        for (section, lo, hi) in sections {
+        for (section, lo, hi) in distinct_ranges(sections) {
             if section == ".text" {
                 required.insert(*lo, (*hi, name.to_owned()));
                 continue;
@@ -324,6 +333,19 @@ pub(super) fn append_input(response: &mut String, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_data_does_not_advance_the_section_offset() {
+        let ranges = [
+            (".text".to_string(), 4, 8),
+            (".rodata.str1.1".to_string(), 28, 31),
+            (".text".to_string(), 16, 20),
+            (".rodata.str1.1".to_string(), 28, 31),
+            (".rodata.str1.1".to_string(), 24, 28),
+        ];
+        let selected: Vec<_> = distinct_ranges(&ranges).collect();
+        assert_eq!(selected, [&ranges[0], &ranges[1], &ranges[2], &ranges[4]]);
+    }
 
     #[test]
     fn pooled_ranges_have_one_definition() {
