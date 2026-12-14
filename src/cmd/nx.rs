@@ -244,6 +244,7 @@ fn project_layout(nso: &Nso, dir: &Path, config: &ModuleConfig) -> Result<Layout
         if !symbol.local {
             layout.override_names.insert(pc, symbol.name.clone());
         }
+        ensure!(!layout.overrides.contains_key(&pc), "Duplicate relocation at {pc:#x}");
         layout.overrides.insert(pc, aarch64::Reloc {
             kind,
             target: symbol.address,
@@ -300,7 +301,8 @@ fn split(nso: &Nso, mut layout: Layout, out: &Path) -> Result<()> {
         .filter(|s| s.function && s.size > 0)
         .map(|s| (s.address, s.size))
         .collect();
-    let mut relocs = aarch64::recover(nso, &functions, &layout.boundaries)?;
+    let symbols = layout.symbols.iter().map(|s| s.address).collect();
+    let mut relocs = aarch64::recover(nso, &functions, &layout.boundaries, &symbols)?;
     relocs.retain(|pc, r| {
         !layout
             .blocks
@@ -308,6 +310,7 @@ fn split(nso: &Nso, mut layout: Layout, out: &Path) -> Result<()> {
             .any(|&(source, start, end)| (start..end).contains(if source { pc } else { &r.target }))
     });
     relocs.extend(layout.overrides.iter().map(|(&pc, &r)| (pc, r)));
+    aarch64::verify(nso, &relocs)?;
     let mut named = BTreeMap::new();
     for symbol in &layout.symbols {
         if !symbol.local {
@@ -386,7 +389,7 @@ fn split(nso: &Nso, mut layout: Layout, out: &Path) -> Result<()> {
             let mut bytes = bytes.to_vec();
             for (&pc, r) in relocs.range(lo..hi) {
                 let i = (pc - lo) as usize;
-                let width = if r.mask > u64::from(u32::MAX) { 8 } else { 4 };
+                let width = r.width();
                 let field = bytes
                     .get_mut(i..i + width)
                     .with_context(|| format!("Split cuts relocation at {pc:#x}"))?;

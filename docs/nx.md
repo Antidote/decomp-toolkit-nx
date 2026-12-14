@@ -51,3 +51,19 @@ add_relocations:
 Verification checks PT_LOAD addresses, flags, sizes, BSS extent and every
 file-backed byte. Packaging preserves the template build ID and compression
 settings. An unchanged image reproduces the input NSO byte for byte.
+
+The NX reader supports little-endian AArch64. ARM32 Thumb requires an ELF32
+reader and a different instruction decoder. In addition to RELA, the reader
+handles RELR bitmaps and GNU-hash-only dynamic symbol tables. Recovery accepts
+32- and 64-bit table-relative jump entries. A MOVZ/MOVK address pair needs a
+known target and a subsequent address use. Use explicit rules for constants
+whose uses are ambiguous or for other move-wide sequences.
+
+Overrides accept ABS and PREL fields of 16, 32 or 64 bits, MOVW_UABS,
+MOVW_SABS and MOVW_PREL groups (including the ABI's unchecked forms), the
+branch and literal-load types, ADR, both ADRP forms and scaled LO12 fields
+through LDST128. For ADR_GOT_PAGE, LD64_GOT_LO12_NC and GOT_LD_PREL19, name
+the existing GOT **slot**. These emit direct page, load and literal references
+to preserve the fixed layout. The splitter rejects duplicate sources,
+overlapping fields, invalid opcodes and values that cannot reproduce the
+linked bytes. Explicit entries take precedence over blocked ranges.
