@@ -45,7 +45,7 @@ fn direct(pc: u64, w: u32) -> Option<Reloc> {
 
 fn low(w: u32) -> Option<(u32, u64)> {
     let imm = u64::from((w >> 10) & 4095);
-    if w & 0xffc00000 == 0x91000000 {
+    if w & 0x7fc00000 == 0x11000000 {
         return Some((R_AARCH64_ADD_ABS_LO12_NC, imm));
     }
     if w & 0x3b000000 != 0x39000000 {
@@ -88,6 +88,16 @@ fn transfer(regs: &mut Registers, pc: u64, w: u32) {
         if w & (1 << 26) == 0 && (w >> 22) & 3 != 0 {
             set(regs, rd, None);
         }
+    } else if w & 0x3b000000 == 0x38000000 && w & 0x00200c00 != 0x00200000 {
+        // Unscaled, pre/post-indexed and register-offset transfers.
+        if w & (1 << 26) == 0 && (w >> 22) & 3 != 0 {
+            set(regs, rd, None);
+        }
+        if w & 0x00200400 == 0x400 {
+            set(regs, rn, None);
+        }
+    } else if w & 0xfff00000 == 0xd5300000 {
+        set(regs, rd, None); // MRS
     } else if w & 0x3a000000 == 0x28000000 {
         // Load/store pair, including writeback
         if w & 0x04400000 == 0x00400000 {
@@ -104,6 +114,8 @@ fn transfer(regs: &mut Registers, pc: u64, w: u32) {
     {
         set(regs, rd, None);
     } else if w == 0xd503201f
+        || w & 0x9f000400 == 0x0e000400 // Advanced SIMD three-register operations
+        || w & 0x5f200c00 == 0x1e200800 // Scalar floating-point binary arithmetic
         || matches!(
             direct(pc, w).map(|r| r.kind),
             Some(R_AARCH64_JUMP26 | R_AARCH64_CONDBR19 | R_AARCH64_TSTBR14)
@@ -221,6 +233,32 @@ fn analyze_code(start: u64, bytes: &[u8], relocs: &mut Relocations, boundaries: 
     }
 }
 
+// A split immediate alone is just an integer. Require a full-width high/low
+// pair, a known symbol and a following address use before treating it as a pointer.
+fn recover_movw(start: u64, bytes: &[u8], symbols: &BTreeSet<u64>, relocs: &mut Relocations) {
+    for (i, window) in bytes.windows(12).step_by(4).enumerate() {
+        let hi = u32::from_le_bytes(window[..4].try_into().unwrap());
+        if hi & 0xffe00000 != 0xd2a00000 {
+            continue;
+        }
+        let lo = u32::from_le_bytes(window[4..8].try_into().unwrap());
+        let usage = u32::from_le_bytes(window[8..].try_into().unwrap());
+        let reg = hi & 31;
+        if reg == 31 || lo & 0xffe0001f != (0xf2800000 | reg) || (usage >> 5) & 31 != reg
+            || (usage & 0x3b000000 != 0x39000000 && usage & 0xffdffc1f != 0xd61f0000)
+        {
+            continue;
+        }
+        let target = u64::from(((hi >> 5 & 65535) << 16) | (lo >> 5 & 65535));
+        if target != 0 && symbols.contains(&target) {
+            let pc = start + i as u64 * 4;
+            for (addr, kind) in [(pc, R_AARCH64_MOVW_UABS_G1), (pc + 4, R_AARCH64_MOVW_UABS_G0_NC)] {
+                relocs.insert(addr, Reloc { target, kind, mask: 0x1fffe0, addend: 0 });
+            }
+        }
+    }
+}
+
 // LDRSW Xt,[Xtable,Windex,UXTW #2]; ADD Xt,Xtable,Xt; BR Xt.
 // Entries are signed displacements from Xtable. Require the address-producing
 // instruction and both register uses; a run of small integers is insufficient.
@@ -240,7 +278,7 @@ fn recover_jump_tables(nso: &Nso, start: u64, bytes: &[u8], relocs: &mut Relocat
         let ldr = ins(2);
         let base = (ldr >> 5) & 31;
         let dest = (br >> 5) & 31;
-        if ldr & 0xffe0dC00 != 0xb8a05800
+        if !matches!(ldr & 0xffe0dc00, 0xb8a05800 | 0xf8605800)
             || add & 0xffe0fc00 != 0x8b000000
             || add & 31 != dest
             || (add >> 5) & 31 != base
@@ -254,20 +292,27 @@ fn recover_jump_tables(nso: &Nso, start: u64, bytes: &[u8], relocs: &mut Relocat
             continue;
         }
         let table = r.target;
-        if table % 4 != 0 || !(ro.address..ro.address + ro.size).contains(&table) {
+        let wide = ldr >> 30 == 3;
+        let width = if wide { 8 } else { 4 };
+        if table % width != 0 || !(ro.address..ro.address + ro.size).contains(&table) {
             continue;
         }
-        for at in (table..ro.address + ro.size).step_by(4) {
-            let Some(data) = nso.bytes(at, 4) else { break };
-            let target = offset(table, i64::from(i32::from_le_bytes(data.try_into().unwrap())));
+        for at in (table..ro.address + ro.size).step_by(width as usize) {
+            let Some(data) = nso.bytes(at, width) else { break };
+            let displacement = if wide {
+                i64::from_le_bytes(data.try_into().unwrap())
+            } else {
+                i64::from(i32::from_le_bytes(data.try_into().unwrap()))
+            };
+            let target = offset(table, displacement);
             if !(start..end).contains(&target) || target % 4 != 0 || relocs.contains_key(&at) {
                 break;
             }
             relocs.insert(at, Reloc {
                 target,
-                kind: R_AARCH64_PREL32,
+                kind: if wide { R_AARCH64_PREL64 } else { R_AARCH64_PREL32 },
                 addend: (at - table) as i64,
-                mask: u32::MAX.into(),
+                mask: if wide { u64::MAX } else { u32::MAX.into() },
             });
         }
     }
@@ -277,6 +322,7 @@ pub fn recover(
     nso: &Nso,
     functions: &BTreeMap<u64, u64>,
     boundaries: &BTreeSet<u64>,
+    symbols: &BTreeSet<u64>,
 ) -> Result<Relocations> {
     let mut relocs = Relocations::new();
     let mut functions = functions.clone();
@@ -295,6 +341,7 @@ pub fn recover(
             "Function outside text"
         );
         analyze_code(start, bytes, &mut relocs, boundaries);
+        recover_movw(start, bytes, symbols, &mut relocs);
         recover_jump_tables(nso, start, bytes, &mut relocs);
     }
 
@@ -380,6 +427,9 @@ fn recover_dynamic(
     let mut abs = |pc, target| {
         relocs.insert(pc, Reloc { target, kind: R_AARCH64_ABS64, addend: 0, mask: u64::MAX });
     };
+    const RELRSZ: u32 = 35;
+    const RELR: u32 = 36;
+    const RELRENT: u32 = 37;
     for i in 0.. {
         let pc = dynamic + 16 * i;
         let tag = quad(pc).context("Unterminated dynamic table")?;
@@ -389,7 +439,7 @@ fn recover_dynamic(
         }
         if matches!(
             tag as u32,
-            DT_PLTGOT
+            RELR | DT_PREINIT_ARRAY | DT_PLTGOT
                 | DT_HASH
                 | DT_GNU_HASH
                 | DT_STRTAB
@@ -405,9 +455,61 @@ fn recover_dynamic(
         }
         tags.insert(tag as u32, v);
     }
-    // The System V hash header records the dynamic symbol count.
-    if let (Some(&hash), Some(&symtab)) = (tags.get(&DT_HASH), tags.get(&DT_SYMTAB)) {
-        let count = u64::from(word(hash + 4).context("Truncated DT_HASH")? as u32);
+    // Packed relative relocations contain both direct addresses and bitmaps.
+    // Only the direct records and referenced in-place addends are addresses.
+    if let Some(&start) = tags.get(&RELR) {
+        let size = *tags.get(&RELRSZ).context("Missing DT_RELRSZ")?;
+        ensure!(tags.get(&RELRENT) == Some(&8) && size % 8 == 0
+            && nso.bytes(start, size).is_some(), "Invalid RELR table");
+        let mut next = None;
+        for i in (0..size).step_by(8) {
+            let pc = start + i;
+            let entry = quad(pc).unwrap();
+            let (base, bits, span) = if entry & 1 == 0 {
+                abs(pc, entry);
+                (entry, 1, 8)
+            } else {
+                (next.context("RELR bitmap without base")?, entry >> 1, 504)
+            };
+            next = Some(base.checked_add(span).context("RELR address overflow")?);
+            for bit in 0..63 {
+                if bits & (1 << bit) != 0 {
+                    let place = base + bit * 8;
+                    if let Some(value) = quad(place) {
+                        abs(place, value);
+                    }
+                }
+            }
+        }
+    }
+    let count = if let Some(&hash) = tags.get(&DT_HASH) {
+        Some(u64::from(word(hash + 4).context("Truncated DT_HASH")? as u32))
+    } else if let Some(&hash) = tags.get(&DT_GNU_HASH) {
+        // Find the final nonempty bucket and follow its terminated chain.
+        ensure!(nso.bytes(hash, 16).is_some(), "Truncated GNU hash");
+        let n = u64::from(word(hash).unwrap() as u32);
+        let first = u64::from(word(hash + 4).unwrap() as u32);
+        let bloom = u64::from(word(hash + 8).unwrap() as u32);
+        let buckets = hash + 16 + bloom * 8;
+        ensure!(nso.bytes(buckets, n * 4).is_some(), "Truncated GNU hash buckets");
+        let last = (0..n).map(|i| word(buckets + i * 4).unwrap() as u32).max().unwrap_or(0);
+        let mut end = first;
+        if last != 0 {
+            end = last.into();
+            ensure!(end >= first, "Invalid GNU hash index");
+            loop {
+                let chain = buckets + (n + end - first) * 4;
+                end += 1;
+                if word(chain).context("Unterminated GNU hash chain")? & 1 != 0 {
+                    break;
+                }
+            }
+        }
+        Some(end)
+    } else {
+        None
+    };
+    if let (Some(count), Some(&symtab)) = (count, tags.get(&DT_SYMTAB)) {
         ensure!(
             tags.get(&DT_SYMENT) == Some(&24) && nso.bytes(symtab, count * 24).is_some(),
             "Invalid dynamic symbol table"
@@ -444,7 +546,7 @@ fn recover_dynamic(
             if info as u32 == R_AARCH64_JUMP_SLOT {
                 jump_slots.insert(place);
             }
-            if info as u32 == R_AARCH64_RELATIVE {
+            if matches!(info as u32, R_AARCH64_RELATIVE | R_AARCH64_IRELATIVE) {
                 abs(pc + 16, addend);
                 if quad(place) == Some(addend) && addend != 0 {
                     abs(place, addend);
@@ -480,8 +582,109 @@ fn recover_dynamic(
     Ok(())
 }
 
+impl Reloc {
+    pub fn width(self) -> usize {
+        match self.kind {
+            R_AARCH64_ABS16 | R_AARCH64_PREL16 => 2,
+            R_AARCH64_ABS64 | R_AARCH64_PREL64 => 8,
+            _ => 4,
+        }
+    }
+
+    fn matches(self, pc: u64, field: u64) -> bool {
+        let value = i128::from(self.target) + i128::from(self.addend);
+        let delta = value - i128::from(pc);
+        let w = field as u32;
+        let kind = self.kind;
+        let fits = |v, bits: u32, abs| {
+            let bound = 1i128 << (bits - 1);
+            (-bound..if abs { 2 * bound } else { bound }).contains(&v)
+                && v as u64 & self.mask == field
+        };
+        match kind {
+            R_AARCH64_ABS16 | R_AARCH64_ABS32 | R_AARCH64_ABS64 => {
+                return fits(value, self.width() as u32 * 8, true);
+            }
+            R_AARCH64_PREL16 | R_AARCH64_PREL32 | R_AARCH64_PREL64 => {
+                return fits(delta, self.width() as u32 * 8, false);
+            }
+            _ if pc & 3 != 0 => return false,
+            R_AARCH64_MOVW_UABS_G0..=R_AARCH64_MOVW_SABS_G2
+            | R_AARCH64_MOVW_PREL_G0..=R_AARCH64_MOVW_PREL_G3 => {
+                let (group, signed, checked, v) = if kind >= R_AARCH64_MOVW_PREL_G0 {
+                    let k = kind - R_AARCH64_MOVW_PREL_G0;
+                    (k / 2, k & 1 == 0, k & 1 == 0, delta)
+                } else if kind >= R_AARCH64_MOVW_SABS_G0 {
+                    (kind - R_AARCH64_MOVW_SABS_G0, true, true, value)
+                } else {
+                    let k = kind - R_AARCH64_MOVW_UABS_G0;
+                    (k / 2, false, k & 1 == 0, value)
+                };
+                let limit = 1i128 << (group * 16 + 16);
+                let opcode = (w >> 29) & 3;
+                let imm = if signed && v < 0 { !v } else { v };
+                return w & 0x1f800000 == 0x12800000
+                    && (w >> 21) & 3 == group && (group < 2 || w >> 31 != 0)
+                    && (!checked || (0..limit).contains(&imm))
+                    && if signed { opcode == if v < 0 { 0 } else { 2 } } else { opcode >= 2 }
+                    && (w >> 5) & 65535 == (imm >> (group * 16)) as u32 & 65535;
+            }
+            R_AARCH64_ADR_PREL_PG_HI21 | R_AARCH64_ADR_PREL_PG_HI21_NC => {
+                let pages = (value >> 12) - i128::from(pc >> 12);
+                return w & 0x9f000000 == 0x90000000
+                    && (kind == R_AARCH64_ADR_PREL_PG_HI21_NC || (-1048576..1048576).contains(&pages))
+                    && (w >> 29 & 3) | ((w >> 5 & 0x7ffff) << 2) == pages as u32 & 0x1fffff;
+            }
+            _ => {}
+        }
+        if let Some(r) = direct(pc, w) {
+            return r.kind == kind && i128::from(r.target) == value;
+        }
+        low(w) == Some((kind, value as u64 & 4095))
+    }
+}
+
+/// Check the actual linked field before discarding any bits, including explicit overrides.
+pub fn verify(nso: &Nso, relocs: &Relocations) -> Result<()> {
+    let mut end = 0;
+    for (&pc, &r) in relocs {
+        ensure!(pc >= end, "Overlapping relocations at {pc:#x}");
+        let data = nso.bytes(pc, r.width() as u64)
+            .with_context(|| format!("Relocation outside file-backed data at {pc:#x}"))?;
+        let mut field = [0; 8];
+        field[..data.len()].copy_from_slice(data);
+        ensure!(r.matches(pc, u64::from_le_bytes(field)), "Relocation mismatch at {pc:#x}: {r:?}");
+        end = pc + data.len() as u64;
+    }
+    Ok(())
+}
+
 pub fn relocation_type(name: &str) -> Option<(u32, u64)> {
     Some(match name.strip_prefix("R_AARCH64_").unwrap_or(name) {
+        "ABS16" => (R_AARCH64_ABS16, 0xffff),
+        "PREL16" => (R_AARCH64_PREL16, 0xffff),
+        "ADR_PREL_PG_HI21_NC" => (R_AARCH64_ADR_PREL_PG_HI21_NC, 0x60ffffe0),
+        "MOVW_UABS_G0" => (R_AARCH64_MOVW_UABS_G0, 0x1fffe0),
+        "MOVW_UABS_G0_NC" => (R_AARCH64_MOVW_UABS_G0_NC, 0x1fffe0),
+        "MOVW_UABS_G1" => (R_AARCH64_MOVW_UABS_G1, 0x1fffe0),
+        "MOVW_UABS_G1_NC" => (R_AARCH64_MOVW_UABS_G1_NC, 0x1fffe0),
+        "MOVW_UABS_G2" => (R_AARCH64_MOVW_UABS_G2, 0x1fffe0),
+        "MOVW_UABS_G2_NC" => (R_AARCH64_MOVW_UABS_G2_NC, 0x1fffe0),
+        "MOVW_UABS_G3" => (R_AARCH64_MOVW_UABS_G3, 0x1fffe0),
+        "MOVW_SABS_G0" => (R_AARCH64_MOVW_SABS_G0, 0x1fffe0),
+        "MOVW_SABS_G1" => (R_AARCH64_MOVW_SABS_G1, 0x1fffe0),
+        "MOVW_SABS_G2" => (R_AARCH64_MOVW_SABS_G2, 0x1fffe0),
+        "MOVW_PREL_G0" => (R_AARCH64_MOVW_PREL_G0, 0x1fffe0),
+        "MOVW_PREL_G0_NC" => (R_AARCH64_MOVW_PREL_G0_NC, 0x1fffe0),
+        "MOVW_PREL_G1" => (R_AARCH64_MOVW_PREL_G1, 0x1fffe0),
+        "MOVW_PREL_G1_NC" => (R_AARCH64_MOVW_PREL_G1_NC, 0x1fffe0),
+        "MOVW_PREL_G2" => (R_AARCH64_MOVW_PREL_G2, 0x1fffe0),
+        "MOVW_PREL_G2_NC" => (R_AARCH64_MOVW_PREL_G2_NC, 0x1fffe0),
+        "MOVW_PREL_G3" => (R_AARCH64_MOVW_PREL_G3, 0x1fffe0),
+        // Fixed-layout objects already own the GOT. Target the existing slot.
+        "ADR_GOT_PAGE" => (R_AARCH64_ADR_PREL_PG_HI21, 0x60ffffe0),
+        "LD64_GOT_LO12_NC" => (R_AARCH64_LDST64_ABS_LO12_NC, 0x3ffc00),
+        "GOT_LD_PREL19" => (R_AARCH64_LD_PREL_LO19, 0xffffe0),
         "ABS64" => (R_AARCH64_ABS64, u64::MAX),
         "ABS32" => (R_AARCH64_ABS32, u32::MAX.into()),
         "PREL64" => (R_AARCH64_PREL64, u64::MAX),
@@ -554,5 +757,35 @@ mod tests {
         assert_eq!(low(0x3dc00400), Some((R_AARCH64_LDST128_ABS_LO12_NC, 16)));
         assert_eq!(low(0x79400400), Some((R_AARCH64_LDST16_ABS_LO12_NC, 2)));
         assert_eq!(low(0xf9480000), None);
+    }
+
+    #[test]
+    fn checked_fields() {
+        let check = |name, target, addend, field| {
+            let (kind, mask) = relocation_type(name).unwrap();
+            Reloc { kind, mask, target, addend }.matches(0x1000, field)
+        };
+        assert!(check("ABS16", 0x10000, -1, 65535));
+        assert!(!check("ABS16", 0x10000, 0, 0));
+        assert!(check("PREL16", 0xffe, 0, 65534));
+        assert!(!check("PREL16", 0x9000, 0, 32768));
+        assert!(check("R_AARCH64_CALL26", 0xffc, 0, 0x97ffffff));
+        assert!(!check("JUMP26", 0xffc, 0, 0x97ffffff));
+        assert!(check("MOVW_PREL_G0", 0xfff, 0, 0x92800000));
+        assert!(!check("MOVW_PREL_G0", 0xfff, 0, 0xd2800000));
+        assert!(check("LD64_GOT_LO12_NC", 0x1010, 0, 0xf9400800));
+        assert!(!check("LD64_GOT_LO12_NC", 0x1011, 0, 0xf9400800));
+    }
+
+    #[test]
+    fn move_wide_requires_evidence() {
+        let bytes = [0xd2a00020u32, 0xf2800100, 0xf9400001]
+            .into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let mut r = Relocations::new();
+        recover_movw(0, &bytes, &BTreeSet::new(), &mut r);
+        assert!(r.is_empty());
+        recover_movw(0, &bytes, &BTreeSet::from([0x10008]), &mut r);
+        assert!(r[&0].matches(0, 0xd2a00020));
+        assert!(r[&4].matches(4, 0xf2800100));
     }
 }
