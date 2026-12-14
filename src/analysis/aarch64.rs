@@ -613,7 +613,10 @@ impl Reloc {
             | R_AARCH64_MOVW_PREL_G0..=R_AARCH64_MOVW_PREL_G3 => {
                 let (group, signed, checked, v) = if kind >= R_AARCH64_MOVW_PREL_G0 {
                     let k = kind - R_AARCH64_MOVW_PREL_G0;
-                    (k / 2, k & 1 == 0, k & 1 == 0, delta)
+                    // LLD writes bits 63:48 directly for G3. Only checked G0-G2
+                    // select MOVN or MOVZ from the sign of the displacement.
+                    let signed = k < 6 && k & 1 == 0;
+                    (k / 2, signed, signed, delta)
                 } else if kind >= R_AARCH64_MOVW_SABS_G0 {
                     (kind - R_AARCH64_MOVW_SABS_G0, true, true, value)
                 } else {
@@ -773,6 +776,9 @@ mod tests {
         assert!(!check("JUMP26", 0xffc, 0, 0x97ffffff));
         assert!(check("MOVW_PREL_G0", 0xfff, 0, 0x92800000));
         assert!(!check("MOVW_PREL_G0", 0xfff, 0, 0xd2800000));
+        assert!(check("MOVW_PREL_G3", 0x430, -8, 0xd2ffffe0));
+        assert!(check("MOVW_PREL_G3", 0x430, -8, 0xf2ffffe0));
+        assert!(!check("MOVW_PREL_G3", 0x430, -8, 0xd2e00000));
         assert!(check("LD64_GOT_LO12_NC", 0x1010, 0, 0xf9400800));
         assert!(!check("LD64_GOT_LO12_NC", 0x1011, 0, 0xf9400800));
     }
