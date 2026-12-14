@@ -1,3 +1,5 @@
+mod thin;
+
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     fs::File,
@@ -42,6 +44,9 @@ pub struct CreateArgs {
     #[argp(positional, from_str_fn(native_path))]
     /// input files
     files: Vec<Utf8NativePathBuf>,
+    #[argp(switch, short = 'T')]
+    /// reference members by path instead of embedding their contents
+    thin: bool,
 }
 
 #[derive(FromArgs, PartialEq, Eq, Debug)]
@@ -72,6 +77,37 @@ pub fn run(args: Args) -> Result<()> {
 fn create(args: CreateArgs) -> Result<()> {
     // Process response files (starting with '@')
     let files = process_rsp(&args.files)?;
+
+    if args.thin {
+        let output = std::path::Path::new(args.out.as_str());
+        if let Some(dir) = output.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut members = Vec::with_capacity(files.len());
+        let mut names = std::collections::BTreeSet::new();
+        for path in &files {
+            let input = std::path::Path::new(path.as_str());
+            let name = thin::member_name(output, input)?;
+            if !names.insert(name.clone()) {
+                bail!("Duplicate thin archive member '{path}'");
+            }
+            if output.canonicalize().ok().as_ref() == Some(&input.canonicalize()?) {
+                bail!("Archive cannot reference itself");
+            }
+            let mut file = open_file(path, false)?;
+            let data = file.map()?;
+            let obj = object::File::parse(data)?;
+            let mut symbols = Vec::new();
+            for symbol in obj.symbols() {
+                if symbol.is_global() && !symbol.is_undefined() && !symbol.name_bytes()?.is_empty() {
+                    symbols.push(symbol.name_bytes()?.to_vec());
+                }
+            }
+            members.push(thin::Member { name, size: data.len() as u64, symbols });
+        }
+        thin::write(&mut buf_writer(&args.out)?, &members)?;
+        return Ok(());
+    }
 
     // Build identifiers & symbol table
     let mut identifiers = Vec::with_capacity(files.len());
