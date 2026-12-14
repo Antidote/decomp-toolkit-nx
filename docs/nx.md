@@ -82,3 +82,25 @@ the existing GOT **slot**. These emit direct page, load and literal references
 to preserve the fixed layout. The splitter rejects duplicate sources,
 overlapping fields, invalid opcodes and values that cannot reproduce the
 linked bytes. Explicit entries take precedence over blocked ranges.
+
+## Linking compiler objects
+
+After a module split, pass a file listing compiled unit names, one per line,
+and the original module's ELF with its dynamic symbols and relocations.
+
+```sh
+dtk nx split config/main/config.yml build/mpr --module main --sources build/mpr/main.sources --elf data/main/main.elf
+ld.lld -static -e 0 --build-id=none --emit-relocs -z max-page-size=0x1000 -T build/mpr/main.ld @build/mpr/main.rsp -o build/mpr/main.elf
+dtk nx verify main build/mpr/main.elf
+```
+
+For an entry such as `Runtime/Memory.cpp`, the compiler input is
+`src/Runtime/Memory.o` under the output directory. DTK maps functions by symbol
+and data by ordered `rename:` ranges. It writes AArch64 relocatable objects
+under `link/src/` and any remaining fragments of partially replaced objects
+under `link/obj/`. The response file reuses untouched split objects. The
+original `obj/` and `src/` files remain available for objdiff.
+
+Compiler relocations reference the module's existing GOT and PLT. Dynamic
+pointers must agree with the loader's relocation records. LLD performs the
+final link. Verify the result before packaging.
