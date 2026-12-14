@@ -1,3 +1,5 @@
+mod source;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
@@ -18,7 +20,7 @@ use crate::{
     analysis::aarch64,
     obj::{ObjArchitecture, ObjInfo, ObjKind, ObjSection, ObjSectionKind, ObjSymbolKind},
     util::{
-        config::{SectionAddressRef, apply_splits, parse_symbol_line, signed_hex_serde},
+        config::{SectionAddressRef, apply_splits_with, parse_symbol_line, signed_hex_serde},
         nso::Nso,
         path::native_path,
     },
@@ -70,6 +72,12 @@ struct Split {
     #[argp(option)]
     /// write loose objects and a build configuration for this module instead of an archive
     module: Option<String>,
+    #[argp(option, from_str_fn(native_path))]
+    /// file listing source units whose compiled objects should participate in the link
+    sources: Option<Utf8NativePathBuf>,
+    #[argp(option, from_str_fn(native_path))]
+    /// original module ELF with loader symbols and dynamic relocations
+    elf: Option<Utf8NativePathBuf>,
 }
 
 #[derive(FromArgs, Debug)]
@@ -112,6 +120,8 @@ struct Layout {
     override_names: BTreeMap<u64, String>,
     #[serde(skip)]
     units: BTreeMap<u64, Vec<(u64, String)>>,
+    #[serde(skip)]
+    sections: HashMap<String, Vec<(String, u64, u64)>>,
 }
 
 #[derive(Deserialize)]
@@ -186,7 +196,15 @@ fn project_layout(nso: &Nso, dir: &Path, config: &ModuleConfig) -> Result<Layout
     );
     let mut layout = Layout::default();
     let path = dir.join(&config.splits);
-    apply_splits(&mut BufReader::new(fs::File::open(&path)?), &mut obj)
+    apply_splits_with(&mut BufReader::new(fs::File::open(&path)?), &mut obj,
+        |unit, section, start, end, rename| {
+            // Only explicitly named data ranges map to compiler input sections.
+            if section == ".text" || rename.is_some() {
+                layout.sections.entry(unit.to_owned()).or_default().push((
+                    rename.unwrap_or(section).to_owned(), start.into(), end.into(),
+                ));
+            }
+        })
         .with_context(|| format!("Reading {}", path.display()))?;
     for (_, _, start, split) in obj.sections.all_splits() {
         ensure!(!split.common && !split.skip, "Unsupported NX split attributes for {}", split.unit);
@@ -304,7 +322,13 @@ fn object_path(module: &str, unit: &str, disambiguate: Option<u64>) -> Result<Pa
     Ok(path)
 }
 
-fn split(nso: &Nso, mut layout: Layout, out: &Path, module: Option<&str>) -> Result<()> {
+fn split(
+    nso: &Nso,
+    mut layout: Layout,
+    out: &Path,
+    module: Option<&str>,
+    sources: Option<source::Sources>,
+) -> Result<()> {
     if let Some(name) = module {
         ensure!(valid_component(name), "Invalid module name: {name}");
     }
@@ -352,7 +376,11 @@ fn split(nso: &Nso, mut layout: Layout, out: &Path, module: Option<&str>) -> Res
     // link-visible alias. Prefer a named enclosing symbol plus its ELF addend.
     let mut targets = BTreeMap::new();
     let mut anchors = BTreeMap::new();
-    for r in relocs.values() {
+    let mut new_anchors = BTreeSet::new();
+    let input = sources.as_ref();
+    for (compiler, r) in relocs.values().map(|r| (false, r))
+        .chain(input.into_iter().flat_map(|s| s.relocs.values()).map(|r| (true, r)))
+    {
         targets.entry(r.target).or_insert_with(|| {
             if let Some((&addr, s)) = named.range(..=r.target).next_back()
                 && (addr == r.target || r.target - addr < s.size)
@@ -360,9 +388,18 @@ fn split(nso: &Nso, mut layout: Layout, out: &Path, module: Option<&str>) -> Res
                 return (s.name.clone(), (r.target - addr) as i64);
             }
             let name = format!("__dtk_nx_{:08x}", r.target);
+            if compiler {
+                new_anchors.insert(r.target);
+            }
             anchors.insert(r.target, name.clone());
             (name, 0)
         });
+    }
+    if let Some(src) = input {
+        // Relocations for compiled code come exclusively from the compiler.
+        relocs.retain(|&pc, _| !src.contains(pc));
+        layout.override_names.retain(|&pc, _| !src.contains(pc));
+        relocs.extend(src.relocs.iter().map(|(&pc, &r)| (pc, r)));
     }
     let mut script = String::from(
         "OUTPUT_ARCH(aarch64)\nPHDRS { text PT_LOAD FLAGS(5); rodata PT_LOAD FLAGS(4); data PT_LOAD FLAGS(6); }\nSECTIONS {\n",
@@ -442,7 +479,65 @@ fn split(nso: &Nso, mut layout: Layout, out: &Path, module: Option<&str>) -> Res
             outputs.push(out.join(path));
         }
     }
+    let mut response = String::new();
+    let mut emit = Vec::new();
     for (index, ((owner, _), parts)) in members.into_iter().enumerate() {
+        if let Some(src) = input {
+            // Preserve unclaimed ranges in partial objects. Full replacements
+            // leave no reference definition for LLD to resolve a second time.
+            let mut residual = Vec::new();
+            let mut changed = false;
+            for (name, kind, lo, hi, bytes) in parts {
+                changed |= new_anchors.range(lo..hi).next().is_some();
+                let mut cursor = lo;
+                for (start, end) in src.intersections(lo, hi) {
+                    changed = true;
+                    if cursor < start {
+                        let slice = if bytes.is_empty() { bytes } else {
+                            &bytes[(cursor - lo) as usize..(start - lo) as usize]
+                        };
+                        residual.push((name, kind, cursor, start, slice));
+                    }
+                    cursor = end;
+                }
+                if cursor < hi {
+                    let slice = if bytes.is_empty() { bytes } else { &bytes[(cursor-lo) as usize..] };
+                    residual.push((name, kind, cursor, hi, slice));
+                }
+            }
+            if !changed {
+                source::append_input(&mut response, &outputs[index])?;
+            } else if !residual.is_empty() {
+                let path = out.join("link").join(outputs[index].strip_prefix(out)?);
+                emit.push((owner, residual, Some(path)));
+            }
+        } else {
+            emit.push((owner, parts, outputs.get(index).cloned()));
+        }
+    }
+    if let Some(src) = input {
+        let mut compiled = BTreeMap::new();
+        for (&lo, (unit, bytes)) in &src.spans {
+            let hi = lo + bytes.len() as u64;
+            let seg = nso.segments.iter().find(|s| lo >= s.address && hi <= s.address + s.size + s.bss)
+                .with_context(|| format!("Source range {lo:#x}..{hi:#x} outside NSO"))?;
+            let (name, kind, slice) = match seg.name {
+                "text" => ("text", SectionKind::Text, bytes.as_slice()),
+                "rodata" => ("rodata", SectionKind::ReadOnlyData, bytes.as_slice()),
+                _ if lo >= seg.address + seg.size => {
+                    ensure!(bytes.iter().all(|&b| b == 0), "Nonzero BSS in {unit}");
+                    ("bss", SectionKind::UninitializedData, &[][..])
+                }
+                _ => ("data", SectionKind::Data, bytes.as_slice()),
+            };
+            compiled.entry(unit).or_insert_with(Vec::new).push((name, kind, lo, hi, slice));
+        }
+        for (unit, parts) in compiled {
+            let path = out.join("link/src").join(unit).with_extension("o");
+            emit.push((unit.clone(), parts, Some(path)));
+        }
+    }
+    for (owner, parts, output) in emit {
         let mut obj =
             write::Object::new(BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little);
         let mut ids = HashMap::new();
@@ -520,7 +615,10 @@ fn split(nso: &Nso, mut layout: Layout, out: &Path, module: Option<&str>) -> Res
             let header = ar::Header::new(owner.into_bytes(), object.len() as u64);
             archive.append(&header, object.as_slice())?;
         } else {
-            let path = &outputs[index];
+            let path = output.as_deref().context("Missing object output")?;
+            if input.is_some() {
+                source::append_input(&mut response, path)?;
+            }
             fs::create_dir_all(path.parent().unwrap())?;
             fs::write(path, object).with_context(|| format!("Writing {}", path.display()))?;
         }
@@ -528,6 +626,10 @@ fn split(nso: &Nso, mut layout: Layout, out: &Path, module: Option<&str>) -> Res
     script.push_str(" /DISCARD/ : { *(.comment) *(.note*) }\n}\n");
     fs::create_dir_all(out)?;
     if let Some(module) = module {
+        if input.is_some() {
+            fs::write(out.join(format!("{module}.rsp")), response)?;
+            return Ok(());
+        }
         let ldscript = format!("{module}.ld");
         fs::write(out.join(&ldscript), script)?;
         let config = serde_json::json!({ "name": module, "ldscript": ldscript, "units": units });
@@ -592,7 +694,17 @@ pub fn run(args: Args) -> Result<()> {
             } else {
                 Layout::default()
             };
-            split(&nso, layout, Path::new(a.output.as_str()), a.module.as_deref())?;
+            let out = Path::new(a.output.as_str());
+            let sources = match (&a.sources, &a.elf) {
+                (None, None) => None,
+                (Some(list), Some(elf)) if a.module.is_some() => {
+                    let native = Path::new(elf.as_str());
+                    nso.verify(&fs::read(native)?)?;
+                    Some(source::read(&layout, out, Path::new(list.as_str()), native)?)
+                }
+                _ => anyhow::bail!("Use --sources with --module and --elf"),
+            };
+            split(&nso, layout, out, a.module.as_deref(), sources)?;
         }
         Command::Pack(a) => {
             let data = nso.pack(open_file(&a.elf, false)?.map()?)?;

@@ -692,6 +692,16 @@ pub fn apply_splits_file(path: &Utf8NativePath, obj: &mut ObjInfo) -> Result<Opt
 
 pub fn apply_splits<R>(r: &mut R, obj: &mut ObjInfo) -> Result<()>
 where R: BufRead + ?Sized {
+    apply_splits_with(r, obj, |_, _, _, _, _| {})
+}
+
+/// Visit splits in input order, before the section map sorts them by address.
+pub fn apply_splits_with<R>(
+    r: &mut R,
+    obj: &mut ObjInfo,
+    mut visit: impl FnMut(&str, &str, u32, u32, Option<&str>),
+) -> Result<()>
+where R: BufRead + ?Sized {
     let mut state = SplitState::None;
     for result in r.lines() {
         let line = result?;
@@ -799,6 +809,7 @@ where R: BufRead + ?Sized {
                     start,
                     end
                 );
+                visit(unit, &name, start, end, rename.as_deref());
                 section.splits.push(start, ObjSplit {
                     unit: unit.clone(),
                     end,
