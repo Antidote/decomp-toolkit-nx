@@ -290,7 +290,14 @@ fn object_symbol(
         value,
         size,
         kind: if function { SymbolKind::Text } else { SymbolKind::Data },
-        scope: if local { SymbolScope::Compilation } else { SymbolScope::Linkage },
+        // objdiff skips hidden definitions. Only synthetic address anchors need STV_HIDDEN.
+        scope: if local {
+            SymbolScope::Compilation
+        } else if name.starts_with("__dtk_nx_") {
+            SymbolScope::Linkage
+        } else {
+            SymbolScope::Dynamic
+        },
         weak,
         section,
         flags: SymbolFlags::None,
@@ -718,6 +725,42 @@ pub fn run(args: Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_symbol_visibility() {
+        use object::{Object, ObjectSymbol};
+
+        let mut obj =
+            write::Object::new(BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little);
+        let text = obj.add_section(vec![], b".text".to_vec(), SectionKind::Text);
+        obj.append_section_data(text, &[0; 16], 4);
+        for (name, offset, local, weak) in [
+            ("global", 0, false, false),
+            ("weak", 4, false, true),
+            ("local", 8, true, false),
+            ("__dtk_nx_0000000c", 12, false, false),
+        ] {
+            obj.add_symbol(object_symbol(
+                name,
+                offset,
+                4,
+                true,
+                local,
+                weak,
+                write::SymbolSection::Section(text),
+            ));
+        }
+
+        let bytes = obj.write().unwrap();
+        let file =
+            object::read::elf::ElfFile64::<object::LittleEndian>::parse(bytes.as_slice()).unwrap();
+        let scope = |name: &str| file.symbol_by_name(name).unwrap().scope();
+        assert_eq!(scope("global"), SymbolScope::Dynamic);
+        assert_eq!(scope("weak"), SymbolScope::Dynamic);
+        assert!(file.symbol_by_name("weak").unwrap().is_weak());
+        assert_eq!(scope("local"), SymbolScope::Compilation);
+        assert_eq!(scope("__dtk_nx_0000000c"), SymbolScope::Linkage);
+    }
 
     #[test]
     fn loose_object_paths() {
