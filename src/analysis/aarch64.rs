@@ -96,6 +96,8 @@ fn transfer(regs: &mut Registers, pc: u64, w: u32) {
         if w & 0x00200400 == 0x400 {
             set(regs, rn, None);
         }
+    } else if matches!(w & 0xfffffc00, 0x1e260000 | 0x9e660000) {
+        set(regs, rd, None); // FMOV Wd, Sn or Xd, Dn
     } else if w & 0xfff00000 == 0xd5300000 {
         set(regs, rd, None); // MRS
     } else if w & 0x3a000000 == 0x28000000 {
@@ -114,6 +116,7 @@ fn transfer(regs: &mut Registers, pc: u64, w: u32) {
     {
         set(regs, rd, None);
     } else if w == 0xd503201f
+        || matches!(w & 0xfffffc00, 0x1e270000 | 0x9e670000) // FMOV Sd, Wn or Dd, Xn
         || w & 0x9f000400 == 0x0e000400 // Advanced SIMD three-register operations
         || w & 0x5f200c00 == 0x1e200800 // Scalar floating-point binary arithmetic
         || matches!(
@@ -732,6 +735,18 @@ mod tests {
         let r = analyze(&[0x90000000, 0xaa0003e1, 0x91000142, 0xf9400c23], &[]);
         assert_eq!(r[&0x1000].target, 0x1018);
         assert_eq!((r[&0x100c].target, r[&0x100c].kind), (0x1018, R_AARCH64_LDST64_ABS_LO12_NC));
+    }
+
+    #[test]
+    fn fmov_clobbers_only_a_general_purpose_destination() {
+        // ADRP x8, page; FMOV d8, x9; FMOV s8, w9; LDR x8, [x8, #0xfb0]
+        let r = analyze(&[0x90000008, 0x9e670128, 0x1e270128, 0xf947d908], &[]);
+        assert_eq!(r[&0x1000].target, 0x1fb0);
+        assert_eq!(r[&0x100c].target, 0x1fb0);
+        for mov in [0x9e660028, 0x1e260028] {
+            let r = analyze(&[0x90000008, mov, 0xf947d908], &[]);
+            assert!(!r.contains_key(&0x1008));
+        }
     }
 
     #[test]
