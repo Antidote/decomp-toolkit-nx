@@ -21,21 +21,25 @@ struct Addresses {
     names: HashMap<String, u64>,
     got: HashMap<u64, u64>,
     dynamic: BTreeMap<u64, u64>,
+    bindings: Bindings,
 }
 
 impl Addresses {
     fn loader(elf: &Elf, layout: &Layout) -> Result<Self> {
         let mut result = Self::default();
         let mut dynamic = HashMap::new();
+        let mut definitions = BTreeMap::new();
         for sym in elf.dynamic_symbols() {
             let name = sym.name()?.to_owned();
             if sym.is_definition() {
+                definitions.entry(sym.address()).or_insert(sym.name()?);
                 result.names.insert(name.clone(), sym.address());
             }
             dynamic.insert(sym.index(), name);
         }
         for sym in &layout.symbols {
             if !sym.local {
+                definitions.entry(sym.address).or_insert(sym.name.as_str());
                 result.names.insert(sym.name.clone(), sym.address);
             }
         }
@@ -73,6 +77,7 @@ impl Addresses {
                 let page = (pc & !4095).wrapping_add_signed(((imm as i32 as i64) << 43) >> 31);
                 let slot = page + u64::from((b >> 10) & 4095) * 8;
                 if let Some(name) = slots.get(&slot) {
+                    result.bindings.plt.insert(pc, (*name).clone());
                     result.names.entry((*name).clone()).or_insert(pc);
                 }
             }
@@ -89,9 +94,46 @@ impl Addresses {
             if region.start >= region.end { continue; }
             for (&pc, &addr) in result.dynamic.range(region) {
                 result.got.entry(addr).or_insert(pc);
+                if let Some(&name) = definitions.get(&addr) {
+                    result.bindings.symbols.insert(pc, name.to_owned());
+                }
             }
         }
         Ok(result)
+    }
+}
+
+/// Reverse the loader's indirections only in compiler-facing objects. The
+/// fixed-address link continues to use the original slots and PLT stubs.
+#[derive(Default)]
+pub(super) struct Bindings {
+    symbols: BTreeMap<u64, String>,
+    plt: BTreeMap<u64, String>,
+}
+
+impl Bindings {
+    pub(super) fn read(path: &Path, layout: &Layout) -> Result<Self> {
+        let bytes = fs::read(path)?;
+        let elf = Elf::parse(&*bytes)?;
+        Ok(Addresses::loader(&elf, layout)?.bindings)
+    }
+
+    pub(super) fn restore(&self, r: &Reloc) -> Option<(u32, &str)> {
+        match r.kind {
+            R_AARCH64_CALL26 | R_AARCH64_JUMP26 => {
+                self.plt.get(&r.target).map(|name| (r.kind, name.as_str()))
+            }
+            R_AARCH64_ADR_PREL_PG_HI21 | R_AARCH64_LDST64_ABS_LO12_NC => {
+                let name = self.symbols.get(&r.target)?;
+                let kind = if r.kind == R_AARCH64_ADR_PREL_PG_HI21 {
+                    R_AARCH64_ADR_GOT_PAGE
+                } else {
+                    R_AARCH64_LD64_GOT_LO12_NC
+                };
+                Some((kind, name))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -356,6 +398,27 @@ mod tests {
         assert!(source.insert("c.cpp", 5, b"x").is_err());
         assert!(!source.contains(8));
         assert!(source.contains(7));
+    }
+
+    #[test]
+    fn restore_clang_bindings() {
+        let mut bindings = Bindings::default();
+        bindings.symbols.insert(0x204a0, "global".to_owned());
+        bindings.plt.insert(0x10390, "use".to_owned());
+        let mut r = Reloc {
+            kind: R_AARCH64_ADR_PREL_PG_HI21,
+            target: 0x204a0,
+            addend: 0,
+            mask: 0x60ffffe0,
+        };
+        assert_eq!(bindings.restore(&r), Some((R_AARCH64_ADR_GOT_PAGE, "global")));
+        r.kind = R_AARCH64_LDST64_ABS_LO12_NC;
+        assert_eq!(bindings.restore(&r), Some((R_AARCH64_LD64_GOT_LO12_NC, "global")));
+        r.target += 8;
+        assert!(bindings.restore(&r).is_none());
+        r.kind = R_AARCH64_JUMP26;
+        r.target = 0x10390;
+        assert_eq!(bindings.restore(&r), Some((R_AARCH64_JUMP26, "use")));
     }
 
     #[test]

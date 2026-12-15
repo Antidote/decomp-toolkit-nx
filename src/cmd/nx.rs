@@ -329,12 +329,110 @@ fn object_path(module: &str, unit: &str, disambiguate: Option<u64>) -> Result<Pa
     Ok(path)
 }
 
+// LLD can select a compiler section by name when it identifies one physical
+// range. Keep address ordering for pooled literals and fragmented sections.
+#[derive(Default)]
+struct InputSections {
+    named: BTreeMap<u64, (u64, String)>,
+}
+
+impl InputSections {
+    fn new(layout: &Layout) -> Self {
+        let mut ranges = BTreeMap::<&str, BTreeSet<(u64, u64)>>::new();
+        for (name, lo, hi) in layout.sections.values().flatten() {
+            if name.starts_with('.')
+                && name != ".text"
+                && !name.starts_with(".text.")
+                && valid_component(name)
+            {
+                ranges.entry(name).or_default().insert((*lo, *hi));
+            }
+        }
+        let mut result = Self::default();
+        for (name, spans) in ranges {
+            if spans.len() != 1 {
+                continue;
+            }
+            let &(lo, hi) = spans.first().unwrap();
+            if lo < hi && layout.boundaries.range(lo + 1..hi).next().is_none() {
+                result.named.entry(lo).or_insert_with(|| (hi, name.to_owned()));
+            }
+        }
+        result
+    }
+
+    fn name(&self, region: &str, lo: u64, hi: u64) -> String {
+        if region == "text" {
+            return format!(".text.{lo:016x}");
+        }
+        if let Some((end, name)) = self.named.get(&lo)
+            && *end == hi
+        {
+            return name.clone();
+        }
+        let group = self.named.range(..=lo).next_back().map_or(0, |(&addr, _)| addr);
+        format!(".{region}.nx{group:016x}_{lo:016x}")
+    }
+
+    fn selectors(&self, region: &str, start: u64, end: u64) -> String {
+        if region == "text" {
+            return "*(SORT_BY_NAME(.text.*))".to_owned();
+        }
+        // Sort residual fragments between named sections. A partial replacement
+        // can introduce new cuts anywhere inside one of these intervals.
+        let sorted = |group: u64| format!("*(SORT_BY_NAME(.{region}.nx{group:016x}_*))");
+        let mut result = String::new();
+        let mut group = self.named.range(..start).next_back().map_or(0, |(&addr, _)| addr);
+        for (&addr, (_, name)) in self.named.range(start..end) {
+            if addr > start {
+                result.push_str(&sorted(group));
+            }
+            result.push_str(&format!("\n  *({name}) "));
+            group = addr;
+        }
+        result.push_str(&sorted(group));
+        result
+    }
+}
+
+fn clang_unit(unit: &str) -> bool {
+    matches!(unit.rsplit_once('.'), Some((_, "c" | "cc" | "cpp" | "cxx")))
+}
+
+// LLD concatenates the input function sections. A group of aliases with the
+// same address owns a single section. Leave gaps and overlapping ranges intact.
+fn function_sections(
+    symbols: &[Symbol],
+    lo: u64,
+    hi: u64,
+) -> Vec<(u64, u64, String)> {
+    let mut parts = Vec::new();
+    let mut cursor = lo;
+    let first = symbols.partition_point(|s| s.address < lo);
+    for s in symbols[first..].iter().take_while(|s| s.address < hi) {
+        if !s.function || s.size == 0 || s.address < cursor || s.size > hi - s.address {
+            continue;
+        }
+        if cursor < s.address {
+            parts.push((cursor, s.address, format!(".text.{cursor:016x}")));
+        }
+        cursor = s.address + s.size;
+        let name = s.name.rsplit_once("::").map_or(s.name.as_str(), |(_, name)| name);
+        parts.push((s.address, cursor, format!(".text.{name}")));
+    }
+    if cursor < hi {
+        parts.push((cursor, hi, format!(".text.{cursor:016x}")));
+    }
+    parts
+}
+
 fn split(
     nso: &Nso,
     mut layout: Layout,
     out: &Path,
     module: Option<&str>,
     sources: Option<source::Sources>,
+    bindings: source::Bindings,
 ) -> Result<()> {
     if let Some(name) = module {
         ensure!(valid_component(name), "Invalid module name: {name}");
@@ -408,6 +506,7 @@ fn split(
         layout.override_names.retain(|&pc, _| !src.contains(pc));
         relocs.extend(src.relocs.iter().map(|(&pc, &r)| (pc, r)));
     }
+    let sections = InputSections::new(&layout);
     let mut script = String::from(
         "OUTPUT_ARCH(aarch64)\nPHDRS { text PT_LOAD FLAGS(5); rodata PT_LOAD FLAGS(4); data PT_LOAD FLAGS(6); }\nSECTIONS {\n",
     );
@@ -456,7 +555,8 @@ fn split(
         }
         let phdr = if name == "bss" { "data" } else { name };
         let noload = if name == "bss" { " (NOLOAD)" } else { "" };
-        script.push_str(&format!(" .{name} {start:#x}{noload} : {{ *(SORT_BY_NAME(.nx.{name}.*)) }} :{phdr}\n ASSERT(SIZEOF(.{name}) == {size:#x}, \"{name} size changed\")\n"));
+        let selectors = sections.selectors(name, start, end);
+        script.push_str(&format!(" .{name} {start:#x}{noload} : {{ {selectors} }} :{phdr}\n ASSERT(SIZEOF(.{name}) == {size:#x}, \"{name} size changed\")\n"));
     }
     let mut units = Vec::new();
     let mut paths = BTreeSet::new();
@@ -480,10 +580,18 @@ fn split(
                 "Duplicate output: {}",
                 path.display()
             );
-            units.push(serde_json::json!({
+            let mut entry = serde_json::json!({
                 "name": unit, "object": path, "autogenerated": autogenerated,
-            }));
-            outputs.push(out.join(path));
+            });
+            let link_path = if clang_unit(&unit) {
+                let fixed = Path::new("link/orig").join(path.strip_prefix("obj")?);
+                entry["link_object"] = serde_json::json!(fixed);
+                fixed
+            } else {
+                path
+            };
+            units.push(entry);
+            outputs.push(out.join(link_path));
         }
     }
     let mut response = String::new();
@@ -515,11 +623,21 @@ fn split(
             if !changed {
                 source::append_input(&mut response, &outputs[index])?;
             } else if !residual.is_empty() {
-                let path = out.join("link").join(outputs[index].strip_prefix(out)?);
-                emit.push((owner, residual, Some(path)));
+                let path = if clang_unit(&owner) {
+                    out.join("link").join(object_path(module.unwrap(), &owner, None)?)
+                } else {
+                    out.join("link").join(outputs[index].strip_prefix(out)?)
+                };
+                emit.push((owner, residual, Some(path), false));
             }
         } else {
-            emit.push((owner, parts, outputs.get(index).cloned()));
+            if let Some(module) = module
+                && clang_unit(&owner)
+            {
+                let path = out.join(object_path(module, &owner, None)?);
+                emit.push((owner.clone(), parts.clone(), Some(path), true));
+            }
+            emit.push((owner, parts, outputs.get(index).cloned(), false));
         }
     }
     if let Some(src) = input {
@@ -541,18 +659,45 @@ fn split(
         }
         for (unit, parts) in compiled {
             let path = out.join("link/src").join(unit).with_extension("o");
-            emit.push((unit.clone(), parts, Some(path)));
+            emit.push((unit.clone(), parts, Some(path), false));
         }
     }
-    for (owner, parts, output) in emit {
+    for (owner, parts, output, clang) in emit {
         let mut obj =
             write::Object::new(BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little);
         let mut ids = HashMap::new();
         let mut pending = Vec::new();
-        for (name, kind, lo, hi, bytes) in parts {
-            let id = obj.add_section(vec![], format!(".nx.{name}.{lo:016x}").into_bytes(), kind);
+        let mut local_sections = BTreeMap::new();
+        let mut inputs = Vec::new();
+        for (region, kind, lo, hi, bytes) in parts {
+            if clang && kind == SectionKind::Text {
+                for (start, end, name) in function_sections(&layout.symbols, lo, hi) {
+                    let data = &bytes[(start - lo) as usize..(end - lo) as usize];
+                    inputs.push((name, kind, start, end, data));
+                }
+            } else {
+                let original = layout.sections.get(&owner).filter(|_| clang).and_then(|ranges| {
+                    ranges.iter().find(|(_, start, end)| *start == lo && *end == hi)
+                });
+                let name = original.map_or_else(|| sections.name(region, lo, hi), |s| s.0.clone());
+                inputs.push((name, kind, lo, hi, bytes));
+            }
+        }
+        for (name, kind, lo, hi, bytes) in inputs {
+            let id = obj.add_section(vec![], name.into_bytes(), kind);
+            if clang && kind != SectionKind::Text {
+                local_sections.insert(lo, (hi, id));
+            }
             let mut bytes = bytes.to_vec();
             for (&pc, r) in relocs.range(lo..hi) {
+                // The assembler resolves ADR to a local jump-table base.
+                if clang && kind == SectionKind::Text
+                    && r.kind == object::elf::R_AARCH64_ADR_PREL_LO21
+                    && (lo..hi).contains(&r.target)
+                    && !layout.overrides.contains_key(&pc)
+                {
+                    continue;
+                }
                 let i = (pc - lo) as usize;
                 let width = r.width();
                 let field = bytes
@@ -566,7 +711,8 @@ fn split(
             if kind == SectionKind::UninitializedData {
                 obj.append_section_bss(id, hi - lo, 1);
             } else {
-                obj.append_section_data(id, &bytes, 1);
+                let align = if clang && kind == SectionKind::Text { 4 } else { 1 };
+                obj.append_section_data(id, &bytes, align);
             }
             let i = layout.symbols.partition_point(|s| s.address < lo);
             for s in layout.symbols[i..].iter().take_while(|s| s.address < hi) {
@@ -598,8 +744,24 @@ fn split(
         }
         for (id, pc, offset, r) in pending {
             let (name, addend) = &targets[&r.target];
-            let name = layout.override_names.get(&pc).unwrap_or(name);
-            let symbol = *ids.entry(name).or_insert_with(|| {
+            let mut name = layout.override_names.get(&pc).unwrap_or(name).as_str();
+            let mut kind = r.kind;
+            let mut addend = *addend + r.addend;
+            let mut section = None;
+            if clang && !layout.overrides.contains_key(&pc) {
+                if let Some((ty, target)) = bindings.restore(r) {
+                    kind = ty;
+                    name = target;
+                    addend = r.addend;
+                } else if let Some((&start, &(end, target))) = local_sections.range(..=r.target).next_back()
+                    && r.target < end
+                    && name.starts_with("__dtk_nx_")
+                {
+                    section = Some(obj.section_symbol(target));
+                    addend = (r.target - start) as i64 + r.addend;
+                }
+            }
+            let symbol = section.unwrap_or_else(|| *ids.entry(name).or_insert_with(|| {
                 obj.add_symbol(object_symbol(
                     name,
                     0,
@@ -609,12 +771,12 @@ fn split(
                     false,
                     write::SymbolSection::Undefined,
                 ))
-            });
+            }));
             obj.add_relocation(id, write::Relocation {
                 offset,
                 symbol,
-                addend: *addend + r.addend,
-                flags: object::RelocationFlags::Elf { r_type: r.kind },
+                addend,
+                flags: object::RelocationFlags::Elf { r_type: kind },
             })?;
         }
         let object = obj.write()?;
@@ -702,8 +864,15 @@ pub fn run(args: Args) -> Result<()> {
                 Layout::default()
             };
             let out = Path::new(a.output.as_str());
+            let mut bindings = source::Bindings::default();
             let sources = match (&a.sources, &a.elf) {
                 (None, None) => None,
+                (None, Some(elf)) if a.module.is_some() => {
+                    let native = Path::new(elf.as_str());
+                    nso.verify(&fs::read(native)?)?;
+                    bindings = source::Bindings::read(native, &layout)?;
+                    None
+                }
                 (Some(list), Some(elf)) if a.module.is_some() => {
                     let native = Path::new(elf.as_str());
                     nso.verify(&fs::read(native)?)?;
@@ -711,7 +880,7 @@ pub fn run(args: Args) -> Result<()> {
                 }
                 _ => anyhow::bail!("Use --sources with --module and --elf"),
             };
-            split(&nso, layout, out, a.module.as_deref(), sources)?;
+            split(&nso, layout, out, a.module.as_deref(), sources, bindings)?;
         }
         Command::Pack(a) => {
             let data = nso.pack(open_file(&a.elf, false)?.map()?)?;
@@ -760,6 +929,45 @@ mod tests {
         assert!(file.symbol_by_name("weak").unwrap().is_weak());
         assert_eq!(scope("local"), SymbolScope::Compilation);
         assert_eq!(scope("__dtk_nx_0000000c"), SymbolScope::Linkage);
+    }
+
+    #[test]
+    fn split_section_names_and_order() {
+        let mut layout = Layout::default();
+        layout.sections.insert("A.cpp".to_owned(), vec![
+            (".text".to_owned(), 0, 4),
+            (".data.rel.ro._ZTV1A".to_owned(), 16, 24),
+            (".rodata.str1.1".to_owned(), 32, 36),
+            (".rodata.str1.1".to_owned(), 40, 44),
+        ]);
+        let sections = InputSections::new(&layout);
+        assert_eq!(sections.name("text", 0, 4), ".text.0000000000000000");
+        assert_eq!(sections.name("data", 16, 24), ".data.rel.ro._ZTV1A");
+        assert_ne!(sections.name("rodata", 32, 36), sections.name("rodata", 40, 44));
+        assert_eq!(
+            sections.selectors("data", 8, 32),
+            "*(SORT_BY_NAME(.data.nx0000000000000000_*))\n  *(.data.rel.ro._ZTV1A) \
+             *(SORT_BY_NAME(.data.nx0000000000000010_*))"
+        );
+    }
+
+    #[test]
+    fn clang_sections_share_aliases_and_keep_padding() {
+        let symbol = |name: &str, address| Symbol {
+            name: name.to_owned(),
+            address,
+            size: 12,
+            function: true,
+            local: false,
+            weak: false,
+        };
+        let symbols = [symbol("get", 0), symbol("alias", 0), symbol("call", 16)];
+        let parts = function_sections(&symbols, 0, 28);
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0], (0, 12, ".text.get".to_owned()));
+        assert_eq!(parts[1].0, 12);
+        assert_eq!(parts[1].1, 16);
+        assert_eq!(parts[2], (16, 28, ".text.call".to_owned()));
     }
 
     #[test]
