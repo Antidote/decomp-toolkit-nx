@@ -325,7 +325,7 @@ pub(super) fn read(
     directory: &Path,
     list: &Path,
     native: &Path,
-) -> Result<Sources> {
+) -> Result<(Sources, Bindings)> {
     let native_bytes = fs::read(native)?;
     let native_elf = Elf::parse(&*native_bytes)?;
     let mut addrs = Addresses::loader(&native_elf, layout)?;
@@ -373,7 +373,7 @@ pub(super) fn read(
                 "{owner} does not supply {} at {:#x}", sym.name, sym.address);
         }
     }
-    Ok(sources)
+    Ok((sources, addrs.bindings))
 }
 
 impl Sources {
