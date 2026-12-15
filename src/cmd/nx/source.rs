@@ -93,7 +93,10 @@ impl Addresses {
         for region in [got, tail].into_iter().flatten() {
             if region.start >= region.end { continue; }
             for (&pc, &addr) in result.dynamic.range(region) {
-                result.got.entry(addr).or_insert(pc);
+                let first = *result.got.entry(addr).or_insert(pc);
+                if first != pc {
+                    result.bindings.got_aliases.insert(pc, first);
+                }
                 if let Some(&name) = definitions.get(&addr) {
                     result.bindings.symbols.insert(pc, name.to_owned());
                 }
@@ -109,6 +112,7 @@ impl Addresses {
 pub(super) struct Bindings {
     symbols: BTreeMap<u64, String>,
     plt: BTreeMap<u64, String>,
+    got_aliases: BTreeMap<u64, u64>,
 }
 
 impl Bindings {
@@ -116,6 +120,25 @@ impl Bindings {
         let bytes = fs::read(path)?;
         let elf = Elf::parse(&*bytes)?;
         Ok(Addresses::loader(&elf, layout)?.bindings)
+    }
+
+    // Folded definitions may have separate GOT entries. Only select the original
+    // slot when the loader resolves it to the compiler's target.
+    pub(super) fn select_got_slots(&self, source: &mut Relocations, native: &Relocations) {
+        if self.got_aliases.is_empty() {
+            return;
+        }
+        for (&pc, r) in source {
+            if !matches!(r.kind, R_AARCH64_ADR_PREL_PG_HI21 | R_AARCH64_LDST64_ABS_LO12_NC) {
+                continue;
+            }
+            let Some(original) = native.get(&pc) else { continue };
+            if original.kind == r.kind && original.addend == 0 && r.addend == 0
+                && self.got_aliases.get(&original.target) == Some(&r.target)
+            {
+                r.target = original.target;
+            }
+        }
     }
 
     pub(super) fn restore(&self, r: &Reloc) -> Option<(u32, &str)> {
@@ -451,6 +474,31 @@ mod tests {
         r.kind = R_AARCH64_JUMP26;
         r.target = 0x10390;
         assert_eq!(bindings.restore(&r), Some((R_AARCH64_JUMP26, "use")));
+    }
+
+    #[test]
+    fn retain_only_equivalent_got_slots() {
+        let mut bindings = Bindings::default();
+        bindings.got_aliases.insert(0x24100, 0x20080);
+        let page = Reloc {
+            kind: R_AARCH64_ADR_PREL_PG_HI21,
+            target: 0x20080,
+            mask: 0x60ffffe0,
+            addend: 0,
+        };
+        let load = Reloc { kind: R_AARCH64_LDST64_ABS_LO12_NC, mask: 0x3ffc00, ..page };
+        let mut source = Relocations::from([(0, page), (4, load), (8, load), (12, load)]);
+        let native = Relocations::from([
+            (0, Reloc { target: 0x24100, ..page }),
+            (4, Reloc { target: 0x24100, ..load }),
+            (8, Reloc { target: 0x24108, ..load }),
+            (12, Reloc { target: 0x24100, ..page }),
+        ]);
+        bindings.select_got_slots(&mut source, &native);
+        assert_eq!(source[&0], native[&0]);
+        assert_eq!(source[&4], native[&4]);
+        assert_eq!(source[&8], load);
+        assert_eq!(source[&12], load);
     }
 
     #[test]

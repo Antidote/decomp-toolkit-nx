@@ -431,7 +431,7 @@ fn split(
     mut layout: Layout,
     out: &Path,
     module: Option<&str>,
-    sources: Option<source::Sources>,
+    mut sources: Option<source::Sources>,
     bindings: source::Bindings,
 ) -> Result<()> {
     if let Some(name) = module {
@@ -482,6 +482,9 @@ fn split(
     let mut targets = BTreeMap::new();
     let mut anchors = BTreeMap::new();
     let mut new_anchors = BTreeSet::new();
+    if let Some(src) = &mut sources {
+        bindings.select_got_slots(&mut src.relocs, &relocs);
+    }
     let input = sources.as_ref();
     for (compiler, r) in relocs.values().map(|r| (false, r))
         .chain(input.into_iter().flat_map(|s| s.relocs.values()).map(|r| (true, r)))
