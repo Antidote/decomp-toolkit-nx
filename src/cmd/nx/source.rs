@@ -223,6 +223,11 @@ impl Sources {
             if !allocated(&section) || section.size() == 0 { continue; }
             let name = section.name()?;
             if name == ".atexit" { continue; }
+            // Clang can emit an allocated BTI/PAC property note even for data-only objects.
+            // The note describes ELF feature flags and has no NSO address.
+            if name == ".note.gnu.property" && section.kind() == object::SectionKind::Note {
+                continue;
+            }
             let index = section.index().0;
             let bytes = section.data()?;
             let mut cursor = 0;
@@ -375,6 +380,33 @@ pub(super) fn append_input(response: &mut String, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_only_object_with_gnu_properties() {
+        use object::{BinaryFormat, Endianness, SectionKind, write};
+
+        let mut obj =
+            write::Object::new(BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little);
+        let note = obj.add_section(vec![], b".note.gnu.property".to_vec(), SectionKind::Note);
+        obj.section_mut(note).flags = SectionFlags::Elf { sh_flags: u64::from(SHF_ALLOC) };
+        obj.append_section_data(note, &[0; 32], 8);
+        let data = obj.add_section(vec![], b".rodata".to_vec(), SectionKind::ReadOnlyData);
+        obj.append_section_data(data, b"data", 4);
+
+        let bytes = obj.write().unwrap();
+        let elf = Elf::parse(bytes.as_slice()).unwrap();
+        let section = elf.section_by_name(".rodata").unwrap().index().0;
+        let spans = BTreeSet::from([Span { section, offset: 0, address: 16, size: 4 }]);
+        let addrs = Addresses::default();
+        let mut sources = Sources::default();
+        sources.add("values.cpp", &elf, &spans, &addrs).unwrap();
+        assert_eq!(sources.spans.len(), 1);
+        assert_eq!(sources.spans[&16].1.as_slice(), b"data");
+
+        let err =
+            Sources::default().add("values.cpp", &elf, &BTreeSet::new(), &addrs).unwrap_err();
+        assert!(err.to_string().contains("Unplaced section .rodata"));
+    }
 
     #[test]
     fn repeated_data_does_not_advance_the_section_offset() {
