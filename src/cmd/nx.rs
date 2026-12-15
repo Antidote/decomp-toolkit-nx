@@ -867,19 +867,18 @@ pub fn run(args: Args) -> Result<()> {
                 Layout::default()
             };
             let out = Path::new(a.output.as_str());
-            let mut bindings = source::Bindings::default();
-            let sources = match (&a.sources, &a.elf) {
-                (None, None) => None,
+            let (sources, bindings) = match (&a.sources, &a.elf) {
+                (None, None) => (None, source::Bindings::default()),
                 (None, Some(elf)) if a.module.is_some() => {
                     let native = Path::new(elf.as_str());
                     nso.verify(&fs::read(native)?)?;
-                    bindings = source::Bindings::read(native, &layout)?;
-                    None
+                    (None, source::Bindings::read(native, &layout)?)
                 }
                 (Some(list), Some(elf)) if a.module.is_some() => {
                     let native = Path::new(elf.as_str());
                     nso.verify(&fs::read(native)?)?;
-                    Some(source::read(&layout, out, Path::new(list.as_str()), native)?)
+                    let (sources, bindings) = source::read(&layout, out, Path::new(list.as_str()), native)?;
+                    (Some(sources), bindings)
                 }
                 _ => anyhow::bail!("Use --sources with --module and --elf"),
             };
