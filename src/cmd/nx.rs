@@ -329,6 +329,72 @@ fn object_path(module: &str, unit: &str, disambiguate: Option<u64>) -> Result<Pa
     Ok(path)
 }
 
+// LLD can select a compiler section by name when it identifies one physical
+// range. Keep address ordering for pooled literals and fragmented sections.
+#[derive(Default)]
+struct InputSections {
+    named: BTreeMap<u64, (u64, String)>,
+}
+
+impl InputSections {
+    fn new(layout: &Layout) -> Self {
+        let mut ranges = BTreeMap::<&str, BTreeSet<(u64, u64)>>::new();
+        for (name, lo, hi) in layout.sections.values().flatten() {
+            if name.starts_with('.')
+                && name != ".text"
+                && !name.starts_with(".text.")
+                && valid_component(name)
+            {
+                ranges.entry(name).or_default().insert((*lo, *hi));
+            }
+        }
+        let mut result = Self::default();
+        for (name, spans) in ranges {
+            if spans.len() != 1 {
+                continue;
+            }
+            let &(lo, hi) = spans.first().unwrap();
+            if lo < hi && layout.boundaries.range(lo + 1..hi).next().is_none() {
+                result.named.entry(lo).or_insert_with(|| (hi, name.to_owned()));
+            }
+        }
+        result
+    }
+
+    fn name(&self, region: &str, lo: u64, hi: u64) -> String {
+        if region == "text" {
+            return format!(".text.{lo:016x}");
+        }
+        if let Some((end, name)) = self.named.get(&lo)
+            && *end == hi
+        {
+            return name.clone();
+        }
+        let group = self.named.range(..=lo).next_back().map_or(0, |(&addr, _)| addr);
+        format!(".{region}.nx{group:016x}_{lo:016x}")
+    }
+
+    fn selectors(&self, region: &str, start: u64, end: u64) -> String {
+        if region == "text" {
+            return "*(SORT_BY_NAME(.text.*))".to_owned();
+        }
+        // Sort residual fragments between named sections. A partial replacement
+        // can introduce new cuts anywhere inside one of these intervals.
+        let sorted = |group: u64| format!("*(SORT_BY_NAME(.{region}.nx{group:016x}_*))");
+        let mut result = String::new();
+        let mut group = self.named.range(..start).next_back().map_or(0, |(&addr, _)| addr);
+        for (&addr, (_, name)) in self.named.range(start..end) {
+            if addr > start {
+                result.push_str(&sorted(group));
+            }
+            result.push_str(&format!("\n  *({name}) "));
+            group = addr;
+        }
+        result.push_str(&sorted(group));
+        result
+    }
+}
+
 fn split(
     nso: &Nso,
     mut layout: Layout,
@@ -408,6 +474,7 @@ fn split(
         layout.override_names.retain(|&pc, _| !src.contains(pc));
         relocs.extend(src.relocs.iter().map(|(&pc, &r)| (pc, r)));
     }
+    let sections = InputSections::new(&layout);
     let mut script = String::from(
         "OUTPUT_ARCH(aarch64)\nPHDRS { text PT_LOAD FLAGS(5); rodata PT_LOAD FLAGS(4); data PT_LOAD FLAGS(6); }\nSECTIONS {\n",
     );
@@ -456,7 +523,8 @@ fn split(
         }
         let phdr = if name == "bss" { "data" } else { name };
         let noload = if name == "bss" { " (NOLOAD)" } else { "" };
-        script.push_str(&format!(" .{name} {start:#x}{noload} : {{ *(SORT_BY_NAME(.nx.{name}.*)) }} :{phdr}\n ASSERT(SIZEOF(.{name}) == {size:#x}, \"{name} size changed\")\n"));
+        let selectors = sections.selectors(name, start, end);
+        script.push_str(&format!(" .{name} {start:#x}{noload} : {{ {selectors} }} :{phdr}\n ASSERT(SIZEOF(.{name}) == {size:#x}, \"{name} size changed\")\n"));
     }
     let mut units = Vec::new();
     let mut paths = BTreeSet::new();
@@ -550,7 +618,7 @@ fn split(
         let mut ids = HashMap::new();
         let mut pending = Vec::new();
         for (name, kind, lo, hi, bytes) in parts {
-            let id = obj.add_section(vec![], format!(".nx.{name}.{lo:016x}").into_bytes(), kind);
+            let id = obj.add_section(vec![], sections.name(name, lo, hi).into_bytes(), kind);
             let mut bytes = bytes.to_vec();
             for (&pc, r) in relocs.range(lo..hi) {
                 let i = (pc - lo) as usize;
@@ -760,6 +828,26 @@ mod tests {
         assert!(file.symbol_by_name("weak").unwrap().is_weak());
         assert_eq!(scope("local"), SymbolScope::Compilation);
         assert_eq!(scope("__dtk_nx_0000000c"), SymbolScope::Linkage);
+    }
+
+    #[test]
+    fn split_section_names_and_order() {
+        let mut layout = Layout::default();
+        layout.sections.insert("A.cpp".to_owned(), vec![
+            (".text".to_owned(), 0, 4),
+            (".data.rel.ro._ZTV1A".to_owned(), 16, 24),
+            (".rodata.str1.1".to_owned(), 32, 36),
+            (".rodata.str1.1".to_owned(), 40, 44),
+        ]);
+        let sections = InputSections::new(&layout);
+        assert_eq!(sections.name("text", 0, 4), ".text.0000000000000000");
+        assert_eq!(sections.name("data", 16, 24), ".data.rel.ro._ZTV1A");
+        assert_ne!(sections.name("rodata", 32, 36), sections.name("rodata", 40, 44));
+        assert_eq!(
+            sections.selectors("data", 8, 32),
+            "*(SORT_BY_NAME(.data.nx0000000000000000_*))\n  *(.data.rel.ro._ZTV1A) \
+             *(SORT_BY_NAME(.data.nx0000000000000010_*))"
+        );
     }
 
     #[test]
